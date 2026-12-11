@@ -1,0 +1,239 @@
+"""Claude in Chrome: which Chrome profiles have the extension, whether it is on, and whether it runs.
+
+Read from Chrome's own files, never through Chrome or the network:
+- `Local State`: the profiles and their names and Google accounts.
+- `<profile>/Secure Preferences`: whether the extension is installed, its version, and why it is
+  off (Chrome's disable reasons).
+- `<profile>/Local Extension Settings/<id>/`: the extension's storage (LevelDB). Only its device id
+  and the name you gave it are read; its sign-in is never read.
+- `lsof` on Chrome's main process: which profiles are open now.
+- Each Claude Code account's `.claude.json`: the browser it is paired with (`chromeExtension`).
+
+Connected is inferred: the extension is on and its profile is open, so its service worker runs and
+holds its link to your Claude account. The link itself lives in Chrome's network process, which no
+file shows; an extension that is signed out also counts as connected.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+from pathlib import Path
+
+from . import leveldb
+from .statusline import account_name
+
+EXTENSION_ID = "fcoeoabgfenejglbffodgkkbkcdhcgfn"  # Claude, on the Chrome Web Store
+STORE_URL = f"https://chromewebstore.google.com/detail/{EXTENSION_ID}"  # shows "Enable this item" when off
+APP = "Google Chrome"
+BRIDGE_KEYS = (b"bridgeDeviceId", b"bridgeDisplayName")
+PROFILE_DIR = re.compile(r"Default|Profile \d+")  # never an option or a path to Chrome
+
+# Chromium's DisableReason bit flags (extensions/browser/disable_reason.h); others show their code.
+DISABLE_REASONS = {
+    1 << 0: "turned off",
+    1 << 1: "needs new permissions",
+    1 << 3: "unsupported",
+    1 << 8: "install not verified",
+    1 << 10: "corrupted",
+    1 << 13: "waiting for you to allow it",
+    1 << 14: "update required by policy",
+    1 << 16: "blocked by policy",
+}
+
+
+def chrome_dir() -> Path:
+    env = os.environ.get("HARNESS_WATCH_CHROME_DIR")
+    return Path(env) if env else Path.home() / "Library" / "Application Support" / "Google" / "Chrome"
+
+
+def _json(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def profile_names(base: Path) -> dict[str, dict]:
+    """{profile dir: {name, email}} from Local State, in Chrome's own order."""
+    cache = ((_json(base / "Local State").get("profile") or {}).get("info_cache")) or {}
+    out = {}
+    for d, info in cache.items():
+        if isinstance(info, dict) and PROFILE_DIR.fullmatch(d):
+            out[d] = {"name": str(info.get("name") or d), "email": str(info.get("user_name") or "") or None}
+    return out
+
+
+def reasons(value) -> list[int]:
+    """Disable reasons as Chrome stores them: a list of flags now, one bitmask in older versions."""
+    if isinstance(value, list):
+        flags = [v for v in value if isinstance(v, int) and v > 0]
+    elif isinstance(value, int):
+        flags = [1 << i for i in range(value.bit_length()) if value >> i & 1]
+    else:
+        flags = []
+    return sorted(set(flags))
+
+
+def extension_state(profile: Path) -> dict | None:
+    """{version, enabled, disabled_because} for the extension in this profile; None if not installed."""
+    for name in ("Secure Preferences", "Preferences"):  # Chrome keeps it in the first, older ones the second
+        settings = ((_json(profile / name).get("extensions") or {}).get("settings")) or {}
+        entry = settings.get(EXTENSION_ID)
+        if isinstance(entry, dict):
+            flags = reasons(entry.get("disable_reasons"))
+            if not flags and entry.get("state") == 0:  # before disable_reasons existed
+                flags = [1]
+            return {"version": (entry.get("manifest") or {}).get("version"), "enabled": not flags,
+                    "disabled_because": [DISABLE_REASONS.get(f, f"code {f}") for f in flags]}
+    return None
+
+
+def bridge(profile: Path) -> dict:
+    """The extension's device id and the name you gave it (stored as JSON strings)."""
+    raw = leveldb.read(profile / "Local Extension Settings" / EXTENSION_ID, BRIDGE_KEYS)
+    out = {}
+    for key, field in zip(BRIDGE_KEYS, ("device_id", "name")):
+        try:
+            value = json.loads(raw[key]) if key in raw else None
+        except ValueError:
+            value = None
+        out[field] = value if isinstance(value, str) and value else None
+    return out
+
+
+def chrome_pid() -> int | None:
+    """Chrome's main (browser) process; its helpers run from inside the app's Frameworks."""
+    try:
+        out = subprocess.run(["ps", "-axo", "pid=,comm="], capture_output=True, text=True, timeout=5,
+                             env={**os.environ, "LC_ALL": "C"}).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for line in out.splitlines():
+        pid, _, comm = line.strip().partition(" ")
+        if comm.strip().endswith(f"/{APP}.app/Contents/MacOS/{APP}"):
+            return int(pid)
+    return None
+
+
+def open_profiles(base: Path, pid: int | None) -> set[str]:
+    """Profile dirs Chrome has files open in: the profiles with a window open (or still running
+    in the background). Empty when Chrome isn't running."""
+    if pid is None:
+        return set()
+    try:
+        out = subprocess.run(["lsof", "-n", "-P", "-p", str(pid), "-Fn"], capture_output=True, text=True,
+                             timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    prefix = f"n{base}/"
+    found = set()
+    for line in out.splitlines():
+        if line.startswith(prefix):
+            d = line[len(prefix):].split("/", 1)[0]
+            if PROFILE_DIR.fullmatch(d):
+                found.add(d)
+    return found
+
+
+def config_dirs(home: Path | None = None) -> list[tuple[str, Path]]:
+    """(account, global config file) for each Claude Code account: the default one, every
+    ~/.claude-*, and $CLAUDE_CONFIG_DIR. Accounts sharing one file (a symlinked dir) count once."""
+    home = home or Path.home()
+    candidates = [("claude", home / ".claude.json")]
+    candidates += [(account_name(str(d)), d / ".claude.json") for d in sorted(home.glob(".claude-*")) if d.is_dir()]
+    if env := os.environ.get("CLAUDE_CONFIG_DIR"):
+        candidates.append((account_name(env), Path(env).expanduser() / ".claude.json"))
+    out, seen = [], set()
+    for account, path in candidates:
+        try:
+            real = path.resolve(strict=True)
+        except OSError:
+            continue
+        if real not in seen:
+            seen.add(real)
+            out.append((account, path))
+    return out
+
+
+_paired: dict[Path, tuple[tuple[int, int], str | None]] = {}
+
+
+def paired_devices(home: Path | None = None) -> dict[str, list[str]]:
+    """{device id: [accounts]}: the browser each Claude Code account sends its browser actions to.
+    A config file is parsed again only when it changes (it can be large)."""
+    out: dict[str, list[str]] = {}
+    for account, path in config_dirs(home):
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        stamp = (st.st_size, st.st_mtime_ns)
+        cached = _paired.get(path)
+        if not cached or cached[0] != stamp:
+            device = (_json(path).get("chromeExtension") or {}).get("pairedDeviceId")
+            cached = _paired[path] = (stamp, device if isinstance(device, str) else None)
+        if cached[1]:
+            out.setdefault(cached[1], []).append(account)
+    return out
+
+
+STATUS_ORDER = {"connected": 0, "disconnected": 1, "disabled": 2}
+
+
+def profiles(base: Path | None = None, pid_fn=chrome_pid, open_fn=open_profiles, paired_fn=paired_devices) -> dict:
+    """Every Chrome profile with the extension installed, connected ones first, plus how many
+    profiles don't have it."""
+    base = base or chrome_dir()
+    names = profile_names(base)
+    pid = pid_fn()
+    running = open_fn(base, pid)
+    paired = paired_fn()
+    items, without = [], 0
+    for d, info in names.items():
+        state = extension_state(base / d)
+        if state is None:
+            without += 1
+            continue
+        status = "disabled" if not state["enabled"] else "connected" if d in running else "disconnected"
+        b = bridge(base / d)
+        items.append({"dir": d, "profile": info["name"], "email": info["email"], **state, **b,
+                      "open": d in running, "status": status, "paired_by": paired.get(b["device_id"] or "", [])})
+    items.sort(key=lambda p: (STATUS_ORDER[p["status"]], p["profile"].lower()))
+    return {"chrome_running": pid is not None, "profiles": items, "without_extension": without,
+            "store_url": STORE_URL}
+
+
+def launch(profile_dir: str, url: str | None = None, pid_fn=chrome_pid, popen=subprocess.Popen,
+           wait_s: float = 5.0) -> bool:
+    """Open a window of this profile (and `url` in it). With Chrome running, its own binary hands
+    the request to the running browser and exits; otherwise `open` starts Chrome through macOS.
+    Started in a session of its own and never killed: should Chrome quit in between, the binary
+    becomes the browser itself and must outlive us. chrome:// pages can't be opened this way
+    (Chrome shows a blank page), hence the Web Store page to turn the extension on."""
+    if not PROFILE_DIR.fullmatch(profile_dir):
+        raise ValueError("not a Chrome profile dir")
+    args = [f"--profile-directory={profile_dir}", "--new-window", *([url] if url else [])]
+    pid = pid_fn()
+    binary = _binary(pid) if pid else None
+    cmd = [binary, *args] if binary else ["open", "-a", APP, "--args", *args]
+    try:
+        proc = popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+        return proc.wait(timeout=wait_s) == 0
+    except subprocess.TimeoutExpired:
+        return True  # still running: it is the browser now
+    except OSError:
+        return False
+
+
+def _binary(pid: int) -> str | None:
+    try:
+        out = subprocess.run(["ps", "-o", "comm=", "-p", str(pid)], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    path = out.strip()
+    return path if path.endswith(f"/{APP}.app/Contents/MacOS/{APP}") and os.path.isfile(path) else None

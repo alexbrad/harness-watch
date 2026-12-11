@@ -1,0 +1,157 @@
+"""Claude in Chrome per profile: from a Chrome data dir laid out as Chrome writes it, through the API."""
+
+import json
+import subprocess
+
+import plyvel
+import pytest
+from fastapi.testclient import TestClient
+
+from harness_watch import chrome, server
+
+ID = chrome.EXTENSION_ID
+PORT = 8787
+ORIGIN = {"origin": f"http://127.0.0.1:{PORT}"}
+
+
+def make_profile(base, d, name, email=None, ext=None, storage=None):
+    """A profile: its Local State entry, the extension's settings entry, its storage."""
+    state_file = base / "Local State"
+    state = json.loads(state_file.read_text()) if state_file.exists() else {"profile": {"info_cache": {}}}
+    state["profile"]["info_cache"][d] = {"name": name, "user_name": email or ""}
+    state_file.write_text(json.dumps(state))
+    (base / d).mkdir()
+    settings = {ID: {"manifest": {"version": "1.0.112"}, **ext}} if ext is not None else {}
+    (base / d / "Secure Preferences").write_text(json.dumps({"extensions": {"settings": settings}}))
+    if storage:
+        (base / d / "Local Extension Settings").mkdir()
+        db = plyvel.DB(str(base / d / "Local Extension Settings" / ID), create_if_missing=True)
+        for k, v in storage.items():
+            db.put(k.encode(), json.dumps(v).encode())
+        db.put(b"accessToken", b'"secret"')  # there, but never read
+        db.compact_range()
+        db.close()
+
+
+@pytest.fixture
+def chrome_dir(tmp_path):
+    base = tmp_path / "Chrome"
+    base.mkdir()
+    make_profile(base, "Default", "Personal", "me@example.com", {"disable_reasons": [1]},
+                 {"bridgeDeviceId": "dev-personal"})
+    make_profile(base, "Profile 1", "Work", "me@work.example", {}, {"bridgeDeviceId": "dev-work", "bridgeDisplayName": "Work laptop"})
+    make_profile(base, "Profile 2", "Side", None, {"disable_reasons": []}, {"bridgeDeviceId": "dev-side"})
+    make_profile(base, "Profile 3", "No Claude")
+    make_profile(base, "Profile 4", "Old", None, {"disable_reasons": 8192 | 2})  # an older Chrome's bitmask
+    return base
+
+
+def read(base, open_dirs=(), paired=None):
+    return chrome.profiles(base, pid_fn=lambda: 42 if open_dirs else None, open_fn=lambda b, pid: set(open_dirs),
+                           paired_fn=lambda: paired or {})
+
+
+def test_lists_profiles_with_the_extension_and_their_state(chrome_dir):
+    r = read(chrome_dir, open_dirs={"Profile 1", "Default"}, paired={"dev-work": ["claude-work"]})
+
+    got = {p["dir"]: (p["status"], p["profile"], p["name"], p["device_id"], p["paired_by"], p["disabled_because"])
+           for p in r["profiles"]}
+    assert got == {
+        "Profile 1": ("connected", "Work", "Work laptop", "dev-work", ["claude-work"], []),
+        "Profile 2": ("disconnected", "Side", None, "dev-side", [], []),
+        "Default": ("disabled", "Personal", None, "dev-personal", [], ["turned off"]),
+        "Profile 4": ("disabled", "Old", None, None, [], ["needs new permissions", "waiting for you to allow it"]),
+    }
+    assert [p["dir"] for p in r["profiles"]] == ["Profile 1", "Profile 2", "Profile 4", "Default"]  # connected first
+    assert r["without_extension"] == 1 and r["chrome_running"] is True
+    assert "secret" not in json.dumps(r)
+
+
+def test_nothing_is_connected_while_chrome_is_closed(chrome_dir):
+    r = read(chrome_dir)
+    assert r["chrome_running"] is False
+    assert {p["status"] for p in r["profiles"]} == {"disconnected", "disabled"}
+
+
+def test_no_chrome_at_all(tmp_path):
+    assert read(tmp_path / "none")["profiles"] == []
+
+
+def test_open_profiles_are_the_dirs_chrome_holds_files_in(chrome_dir):
+    """Against a real process holding files open, as Chrome does."""
+    (chrome_dir / "Profile 2" / "History").write_text("")
+    holder = subprocess.Popen(["sleep", "30"], stdin=open(chrome_dir / "Profile 2" / "History"))
+    try:
+        assert chrome.open_profiles(chrome_dir, holder.pid) == {"Profile 2"}
+    finally:
+        holder.kill()
+        holder.wait()
+    assert chrome.open_profiles(chrome_dir, None) == set()
+
+
+def test_each_account_is_paired_with_its_browser(tmp_path, monkeypatch):
+    """The default account, ~/.claude-* accounts, and a symlinked dir counted once."""
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    (tmp_path / ".claude.json").write_text(json.dumps({"chromeExtension": {"pairedDeviceId": "dev-a"}}))
+    (tmp_path / ".claude-work").mkdir()
+    (tmp_path / ".claude-work" / ".claude.json").write_text(json.dumps({"chromeExtension": {"pairedDeviceId": "dev-b"}}))
+    (tmp_path / ".claude-alias").symlink_to(tmp_path / ".claude-work")
+    (tmp_path / ".claude-new").mkdir()  # never paired
+
+    assert chrome.paired_devices(tmp_path) == {"dev-a": ["claude"], "dev-b": ["claude-alias"]}
+
+
+@pytest.mark.parametrize("running, expected", [
+    (True, ["/Apps/Google Chrome.app/Contents/MacOS/Google Chrome", "--profile-directory=Profile 2", "--new-window", chrome.STORE_URL]),
+    (False, ["open", "-a", "Google Chrome", "--args", "--profile-directory=Profile 2", "--new-window", chrome.STORE_URL]),
+])
+def test_launch_hands_the_profile_to_chrome(monkeypatch, running, expected):
+    monkeypatch.setattr(chrome, "_binary", lambda pid: "/Apps/Google Chrome.app/Contents/MacOS/Google Chrome")
+    calls = []
+
+    class Proc:
+        def __init__(self, cmd, **kw):
+            calls.append((cmd, kw["start_new_session"]))
+
+        def wait(self, timeout):
+            return 0
+
+    assert chrome.launch("Profile 2", chrome.STORE_URL, pid_fn=lambda: 1 if running else None, popen=Proc)
+    assert calls == [(expected, True)]
+
+
+def test_launch_refuses_anything_but_a_profile_dir():
+    for bad in ("--headless", "../x", "Profile 1/..", "Profile"):
+        with pytest.raises(ValueError):
+            chrome.launch(bad, pid_fn=lambda: None, popen=None)
+
+
+def test_api_lists_browsers_and_opens_or_enables_a_profile(chrome_dir, monkeypatch):
+    """End to end: the page's requests, the real reader on a Chrome dir, the launch at the boundary."""
+    monkeypatch.setenv("HARNESS_WATCH_CHROME_DIR", str(chrome_dir))
+    launched = []
+    app = server.create_app(port=PORT, browsers_fn=lambda: chrome.profiles(
+        pid_fn=lambda: None, paired_fn=lambda: {"dev-side": ["claude"]}),
+        launch_fn=lambda d, url: launched.append((d, url)) or True)
+    c = TestClient(app, base_url=f"http://127.0.0.1:{PORT}")
+
+    r = c.get("/api/browsers").json()
+    side = next(p for p in r["profiles"] if p["dir"] == "Profile 2")
+    assert (side["status"], side["paired_by"]) == ("disconnected", ["claude"])
+
+    assert c.post("/api/browsers/Profile 2/open", headers=ORIGIN).json() == {"ok": True}
+    assert c.post("/api/browsers/Default/enable", headers=ORIGIN).json() == {"ok": True}
+    assert launched == [("Profile 2", None), ("Default", chrome.STORE_URL)]
+
+    assert c.post("/api/browsers/Profile 3/open", headers=ORIGIN).status_code == 404  # no extension there
+    assert c.post("/api/browsers/Profile 2/delete", headers=ORIGIN).status_code == 404
+    assert c.post("/api/browsers/Profile 2/open", headers={"origin": "https://evil.example"}).status_code == 403
+    assert len(launched) == 2
+
+
+def test_api_reports_when_chrome_cannot_open(chrome_dir, monkeypatch):
+    monkeypatch.setenv("HARNESS_WATCH_CHROME_DIR", str(chrome_dir))
+    app = server.create_app(port=PORT, browsers_fn=lambda: chrome.profiles(pid_fn=lambda: None, paired_fn=dict),
+                            launch_fn=lambda d, url: False)
+    c = TestClient(app, base_url=f"http://127.0.0.1:{PORT}")
+    assert c.post("/api/browsers/Profile 1/open", headers=ORIGIN).status_code == 502

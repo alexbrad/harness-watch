@@ -22,7 +22,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import agent, iterm, key, registry, session, usage
+from . import agent, chrome, iterm, key, registry, session, usage
 from .paths import CACHE
 
 HOST = "127.0.0.1"
@@ -130,6 +130,8 @@ def create_app(
     usage_fn=lambda: [],
     hostname: str | None = None,
     page_key: str | None = None,
+    browsers_fn=chrome.profiles,
+    launch_fn=chrome.launch,
 ) -> FastAPI:
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -333,6 +335,26 @@ def create_app(
             raise HTTPException(409, f"the session's start directory no longer exists: {cwd or '?'}")
         if not await asyncio.to_thread(fork_fn, cwd, session_id, name, window):
             raise HTTPException(502, "iTerm2 could not open a tab")
+        return {"ok": True}
+
+    @app.get("/api/browsers")
+    async def browsers():
+        """Chrome profiles with the Claude extension: on, off, open, paired (chrome.py)."""
+        return await asyncio.to_thread(browsers_fn)
+
+    @app.post("/api/browsers/{profile_dir}/{action}")
+    async def browser_action(profile_dir: str, action: str):
+        """open: a window of the profile, which starts the extension. enable: the extension's Web
+        Store page in that profile, whose "Enable this item" turns it on (Chrome lets nothing
+        outside it flip the switch, and won't open chrome://extensions from a command line)."""
+        if action not in ("open", "enable"):
+            raise HTTPException(404, "no such action")
+        known = {p["dir"]: p for p in (await asyncio.to_thread(browsers_fn))["profiles"]}
+        if profile_dir not in known:
+            raise HTTPException(404, "no Chrome profile with the Claude extension by that name")
+        url = chrome.STORE_URL if action == "enable" else None
+        if not await asyncio.to_thread(launch_fn, profile_dir, url):
+            raise HTTPException(502, "Chrome could not open the profile")
         return {"ok": True}
 
     app.mount("/", Static(directory=STATIC, html=True), name="static")
