@@ -1,7 +1,13 @@
-"""Which git repo a path belongs to and which branch that repo is on, read from `.git` directly."""
+"""Which git repo a path belongs to and which branch that repo is on, read from `.git` directly.
+
+Paths come from transcripts, where the shell parser can read part of a command as a file name, so
+they are checked with `os.path`, which answers False for any path the system can't look up (on
+Python 3.12, `Path.exists()` and `Path.is_dir()` raise for one with a name over 255 bytes).
+"""
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 _roots: dict[str, str] = {}  # only hits are cached: a missing dir may be created or cloned later
@@ -13,17 +19,34 @@ def repo_root(directory: str) -> str | None:
         return _roots[directory]
     p = Path(directory)
     for d in (p, *p.parents):
-        if (d / ".git").exists():
+        if os.path.exists(d / ".git"):
             if len(_roots) < 10_000:
                 _roots[directory] = str(d)
             return str(d)
     return None
 
 
+NAME_MAX = 255  # APFS: characters (UTF-16 units) in one name
+PATH_MAX = 1024  # macOS: bytes in a whole path, its terminating NUL included
+
+
+def lookupable(path: str) -> bool:
+    """False for a path no file can have (a name over 255 characters, a path of 1024 bytes or more,
+    a NUL byte or text that can't be encoded): part of a command the shell parser read as a file
+    name. Decided from the text alone, so a missing folder in front of the long name doesn't hide it."""
+    path = str(Path(path))  # as repo_of reads it: "//" and "/./" collapsed
+    try:
+        raw = os.fsencode(path)  # a high lone surrogate (JSON allows one) can't be encoded
+        names = [len(part.encode("utf-16-le", "surrogatepass")) // 2 for part in path.split("/")]
+    except UnicodeError:
+        return False
+    return len(raw) < PATH_MAX and b"\0" not in raw and max(names) <= NAME_MAX
+
+
 def repo_of(path: str) -> str | None:
     """Repo of a file or directory path; the file need not exist yet."""
     p = Path(path)
-    return repo_root(str(p if p.is_dir() else p.parent))
+    return repo_root(str(p if os.path.isdir(p) else p.parent))
 
 
 def missing_root(path: str) -> str:
@@ -31,7 +54,7 @@ def missing_root(path: str) -> str:
     p = Path(path)
     top = p
     for d in p.parents:
-        if d.exists():
+        if os.path.exists(d):
             return str(top)
         top = d
     return str(top)
