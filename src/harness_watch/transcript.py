@@ -270,7 +270,7 @@ class TranscriptStats:
             path = _absolute(args.get("path") or cwd, cwd)
             if not path:
                 return
-            seen = self.files_read if name == "Grep" and Path(path).is_file() else self.dirs_listed
+            seen = self.files_read if name == "Grep" and os.path.isfile(path) else self.dirs_listed
             seen[path] = seen.get(path, 0) + 1
 
     def _record_branch(self, path: str, cwd: str | None) -> None:
@@ -280,6 +280,8 @@ class TranscriptStats:
     def _resolve_edits(self) -> None:
         pending, self._unresolved = self._unresolved, []
         for path, cwd, branch_then in pending:
+            if not gitinfo.lookupable(path):
+                continue  # part of a command read as a file name: no repo, branch or removed folder
             root = gitinfo.repo_of(path)
             if root is None:
                 if not os.path.isdir(os.path.dirname(path)):
