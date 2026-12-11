@@ -12,6 +12,7 @@
     <nav class="tabs" id="tabs">
       <button data-view="live">Running</button>
       <button data-view="all">All sessions</button>
+      <button data-view="browsers">Browsers</button>
     </nav>
     <div class="summary" id="summary"></div>
     <div class="conn" id="conn" title="Live connection to the dashboard server"></div>
@@ -59,6 +60,23 @@
           <tbody></tbody>
         </table>
         <div class="pager" id="pager"></div>
+      </div>
+      <div id="browsers-view" hidden>
+        <p class="indexing" id="browsers-note" hidden></p>
+        <table id="browsers">
+          <thead>
+            <tr>
+              <th class="col-status">Extension</th>
+              <th>Chrome profile</th>
+              <th title="The name Claude Code shows when it asks which browser to use">Name in Claude Code</th>
+              <th title="The Claude Code account that sends its browser actions here">Used by</th>
+              <th class="col-num">Version</th>
+              <th class="col-browser-action"></th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+        <p class="browsers-help muted" id="browsers-help"></p>
       </div>
     </main>
   </div>

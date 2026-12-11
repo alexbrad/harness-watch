@@ -391,3 +391,16 @@ svg.has-sel .fl-msg:not(.sel) { opacity: .2; }
   .usage-row .bar { grid-column: 1 / -1; grid-row: 2; }
   .usage-reset { grid-column: 1 / -1; }
 }
+
+/* Browsers: Claude in Chrome per Chrome profile */
+.pill.off { color: var(--warn); border: 1px solid currentColor; }
+tr.browser.disabled td { color: var(--muted); }
+tr.browser.disabled .name { font-weight: 500; }
+.col-browser-action { width: 120px; text-align: right; }
+.col-browser-action button {
+  font: inherit; font-size: 13px; padding: 3px 10px; border-radius: 6px; cursor: pointer;
+  border: 1px solid var(--border); background: var(--bg); color: var(--text); white-space: nowrap;
+}
+.col-browser-action button:disabled { opacity: .5; cursor: default; }
+.browsers-help { font-size: 13px; margin: 10px 2px; max-width: 820px; }
+

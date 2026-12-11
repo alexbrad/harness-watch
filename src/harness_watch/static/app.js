@@ -26,12 +26,14 @@ const tabs = document.getElementById("tabs");
 const search = document.getElementById("search");
 const searchCount = document.getElementById("search-count");
 const usageBox = document.getElementById("usage");
+const browsersBody = document.querySelector("#browsers tbody");
 let sessions = [];
 let usage = [];  // plan limits per account, as /usage shows them
-// URL hash: "#<id>" (running view), "#all" or "#all/<id>" (all sessions view).
+// URL hash: "#<id>" (running view), "#all" or "#all/<id>" (all sessions view), "#browsers".
 const hash = decodeURIComponent(location.hash.slice(1));
-let view = hash === "all" || hash.startsWith("all/") ? "all" : "live";
-let selectedId = (view === "all" ? hash.slice(4) : hash) || null;
+let view = hash === "all" || hash.startsWith("all/") ? "all" : hash === "browsers" ? "browsers" : "live";
+let browsers = {data: null, loadedAt: 0};  // Chrome profiles with the Claude extension
+let selectedId = (view === "all" ? hash.slice(4) : view === "browsers" ? "" : hash) || null;
 let history_ = {page: 1, size: 50, total: null, all: null, q: "", items: [], indexing: null, loadedAt: 0};
 let historySeq = 0;  // only the newest response is shown while typing
 let closed = {key: null, data: null, loading: null};  // detail of a session that isn't running
@@ -160,11 +162,15 @@ function renderHeader() {
     (limited.size ? ` · <b class="limit">${[...limited].map(esc).join(", ")} at limit</b>` : "");
   for (const b of tabs.querySelectorAll("button")) {
     b.classList.toggle("active", b.dataset.view === view);
-    const n = b.dataset.view === "live" ? sessions.length : history_.all;
-    b.innerHTML = `${b.dataset.view === "live" ? "Running" : "All sessions"}${n != null ? `<span class="count">${n}</span>` : ""}`;
+    const v = b.dataset.view;
+    const n = v === "live" ? sessions.length : v === "all" ? history_.all : connectedCount();
+    const label = {live: "Running", all: "All sessions", browsers: "Browsers"}[v];
+    const tip = v === "browsers" ? ' title="Chrome profiles with Claude in Chrome connected"' : "";
+    b.innerHTML = `${label}${n != null ? `<span class="count"${tip}>${n}</span>` : ""}`;
   }
   document.getElementById("live-view").hidden = view !== "live";
   document.getElementById("all-view").hidden = view !== "all";
+  document.getElementById("browsers-view").hidden = view !== "browsers";
   renderUsage();
 }
 
@@ -1125,7 +1131,87 @@ async function loadHistory(page = history_.page) {
 function render() {
   renderTable();
   if (view === "all") renderHistory();
+  if (view === "browsers") renderBrowsers();
   renderDetail();
+}
+
+// --- Browsers: Claude in Chrome per Chrome profile ---
+
+function connectedCount() {
+  return browsers.data ? browsers.data.profiles.filter(p => p.status === "connected").length : null;
+}
+
+async function loadBrowsers() {
+  try {
+    const resp = await fetch("/api/browsers");
+    if (!resp.ok) return;
+    browsers = {data: await resp.json(), loadedAt: Date.now()};
+    render();
+  } catch (_) { /* server restarting: the next tick retries */ }
+}
+
+const BROWSER_STATUS = {
+  connected: ["live", "connected", "On, and its profile is open: Claude Code can use it"],
+  disconnected: ["closed", "disconnected", "On, but no window of this profile is open"],
+  disabled: ["off", "disabled", "Turned off in this profile"],
+};
+
+function browserRow(p) {
+  const [cls, label, tip] = BROWSER_STATUS[p.status];
+  const why = p.status === "disabled" && p.disabled_because.length ? `<span class="since">${esc(p.disabled_because.join(", "))}</span>` : "";
+  const name = p.name
+    ? `<span class="name">${esc(p.name)}</span>`
+    : `<span class="muted" title="Claude Code lists it as “Browser 1”, “Browser 2”…">no name</span>
+       <span class="since">suggested: ${esc(p.profile)}</span>`;
+  const users = p.paired_by.map(a => {
+    const warn = p.status !== "connected" ? ` <span class="warn-icon" title="${esc(`${a} sends its browser actions here, but this extension is ${label}`)}">⚠</span>` : "";
+    return `<span class="account ${a === "claude" ? "" : "work"}" title="Claude Code (${esc(a)}) sends its browser actions here">${esc(a)}</span>${warn}`;
+  }).join("<br>");
+  const action = p.status === "disabled"
+    ? `<button data-browser="enable" data-dir="${esc(p.dir)}" title="Opens the extension's Chrome Web Store page in this profile: click “Enable this item” there">Enable…</button>`
+    : `<button data-browser="open" data-dir="${esc(p.dir)}" title="Opens a new window of this profile${p.status === "connected" ? "" : ": the extension starts and connects"}">${p.status === "connected" ? "Open window" : "Connect"}</button>`;
+  return `
+    <tr class="browser ${p.status}">
+      <td><span class="pill ${cls}" title="${esc(tip)}">${label}</span>${why}</td>
+      <td><span class="name">${esc(p.profile)}</span>${p.email ? `<span class="since">${esc(p.email)}</span>` : ""}</td>
+      <td>${name}</td>
+      <td>${users}</td>
+      <td class="col-num muted">${esc(p.version || "")}</td>
+      <td class="col-browser-action">${action}</td>
+    </tr>`;
+}
+
+function renderBrowsers() {
+  const d = browsers.data;
+  const note = document.getElementById("browsers-note");
+  note.hidden = !(d && !d.chrome_running);
+  note.textContent = "Chrome isn't running: every extension is disconnected.";
+  browsersBody.innerHTML = !d ? `<tr><td colspan="6" class="empty">Reading Chrome's profiles…</td></tr>`
+    : d.profiles.map(browserRow).join("") || `<tr><td colspan="6" class="empty">No Chrome profile has the Claude extension.</td></tr>`;
+  const unnamed = d && d.profiles.some(p => !p.name);
+  document.getElementById("browsers-help").innerHTML = !d ? "" : [
+    d.without_extension ? `${plural(d.without_extension, "other Chrome profile")} without the extension.` : "",
+    unnamed ? "To name one: connect it, then in Claude Code ask Claude to switch browser. Each connected extension " +
+      "shows a confirmation screen with a name field; type the name there." : "",
+  ].filter(Boolean).join(" ");
+}
+
+async function browserAction(btn) {
+  const {browser: action, dir} = btn.dataset;
+  const p = browsers.data?.profiles.find(x => x.dir === dir);
+  btn.disabled = true;  // one click, one window
+  try {
+    const resp = await fetch(`/api/browsers/${encodeURIComponent(dir)}/${action}`, {method: "POST"});
+    const body = await resp.json().catch(() => ({}));
+    if (!resp.ok) return toast(body.detail || body.error || `Failed (${resp.status})`, true);
+    toast(action === "enable" ? `Opened the Web Store in ${p?.profile || dir}: click “Enable this item”`
+      : `Opened a window of ${p?.profile || dir}`);
+    for (const ms of [3000, 12000]) setTimeout(loadBrowsers, ms);  // Chrome writes its settings a few seconds later
+  } catch (err) {
+    toast(`Failed: ${err}`, true);
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 let toastTimer;
@@ -1200,8 +1286,9 @@ async function focusSession(pid) {
 
 function select(id) {
   if (id !== selectedId) forking = null;
-  selectedId = id;
-  const h = view === "all" ? (id ? `#all/${encodeURIComponent(id)}` : "#all") : (id ? `#${encodeURIComponent(id)}` : "");
+  selectedId = view === "browsers" ? null : id;
+  id = selectedId;
+  const h = view === "browsers" ? "#browsers" : view === "all" ? (id ? `#all/${encodeURIComponent(id)}` : "#all") : (id ? `#${encodeURIComponent(id)}` : "");
   history.replaceState(null, "", h || location.pathname);
   render();
 }
@@ -1213,7 +1300,13 @@ function setView(v) {
     loadHistory();
     search.focus();
   }
+  if (v === "browsers") loadBrowsers();
 }
+
+browsersBody.addEventListener("click", ev => {
+  const btn = ev.target.closest("button[data-browser]");
+  if (btn && !btn.disabled) browserAction(btn);
+});
 
 tabs.addEventListener("click", ev => {
   const b = ev.target.closest("button[data-view]");
@@ -1437,10 +1530,13 @@ function connect() {
 
 connect();
 if (view === "all") loadHistory();
+loadBrowsers();  // for the tab's count
 setInterval(() => {
   renderTable();  // keep idle timers ticking between updates
   renderUsage();  // and reset countdowns and "as of": a closed account's reading never changes
   renderDetail();  // and running times; refreshes open shell outputs
   // The all-sessions list: every second while indexing, else every 10 s.
   if (view === "all" && (history_.indexing?.running || Date.now() - history_.loadedAt > 10_000)) loadHistory();
+  // Browsers: every 5 s while shown, else every minute for the tab's count.
+  if (Date.now() - browsers.loadedAt > (view === "browsers" ? 5_000 : 60_000)) loadBrowsers();
 }, 1000);
