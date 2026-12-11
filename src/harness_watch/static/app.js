@@ -1153,6 +1153,7 @@ async function loadBrowsers() {
 const BROWSER_STATUS = {
   working: ["busy-now", "working", "A Claude Code session is using it right now"],
   connected: ["busy", "connected", "On, and its profile is open: Claude Code can use it"],
+  "signed out": ["off", "signed out", "On and open, but signed out of Claude: no Claude Code session can use it"],
   disconnected: ["closed", "disconnected", "On, but no window of this profile is open"],
   disabled: ["off", "disabled", "Turned off in this profile"],
 };
@@ -1166,9 +1167,15 @@ function browserRow(p) {
     : `<span class="muted" title="Claude Code lists it as “Browser 1”, “Browser 2”…">no name</span>
        <span class="since">suggested: ${esc(p.profile)}</span>`;
   const users = p.paired_by.map(a => {
-    const warn = p.status !== "connected" && p.status !== "working" ? ` <span class="warn-icon" title="${esc(`${a} sends its browser actions here, but this extension is ${label}`)}">⚠</span>` : "";
+    const problem = p.signed_in && p.signed_in.account !== a ? "the extension is signed into another Claude account"
+      : p.status !== "connected" && p.status !== "working" ? `this extension is ${p.status}` : "";
+    const warn = problem ? ` <span class="warn-icon" title="${esc(`${a} sends its browser actions here, but ${problem}`)}">⚠</span>` : "";
     return `<span class="account ${a === "claude" ? "" : "work"}" title="Claude Code (${esc(a)}) sends its browser actions here">${esc(a)}</span>${warn}`;
   }).join("<br>");
+  const login = p.signed_in;
+  const account = !login ? `<span class="muted">signed out</span>`
+    : login.account ? `<span class="account ${login.account === "claude" ? "" : "work"}">${esc(login.account)}</span>${login.email ? `<span class="since">${esc(login.email)}</span>` : ""}`
+    : `<span class="muted" title="Not the login of any Claude Code config on this Mac">another Claude account</span>`;
   const action = !p.enabled
     ? `<button data-browser="enable" data-dir="${esc(p.dir)}" title="Opens the extension's Chrome Web Store page in this profile: click “Enable this item” there">Enable…</button>`
     : `<button data-browser="disable" data-dir="${esc(p.dir)}" title="Opens the extension's settings in a new window of this profile: turn it off with its switch">Disable…</button>`;
@@ -1177,6 +1184,7 @@ function browserRow(p) {
       <td><span class="pill ${cls}" title="${esc(tip)}">${label}</span>${why}</td>
       <td><span class="name">${esc(p.profile)}</span>${p.email ? `<span class="since">${esc(p.email)}</span>` : ""}</td>
       <td>${name}</td>
+      <td>${account}</td>
       <td>${users}</td>
       <td class="col-num muted">${esc(p.version || "")}</td>
       <td class="col-browser-action">${action}</td>
@@ -1188,8 +1196,8 @@ function renderBrowsers() {
   const note = document.getElementById("browsers-note");
   note.hidden = !(d && !d.chrome_running);
   note.textContent = "Chrome isn't running: every extension is disconnected.";
-  browsersBody.innerHTML = !d ? `<tr><td colspan="6" class="empty">Reading Chrome's profiles…</td></tr>`
-    : d.profiles.map(browserRow).join("") || `<tr><td colspan="6" class="empty">No Chrome profile has the Claude extension.</td></tr>`;
+  browsersBody.innerHTML = !d ? `<tr><td colspan="7" class="empty">Reading Chrome's profiles…</td></tr>`
+    : d.profiles.map(browserRow).join("") || `<tr><td colspan="7" class="empty">No Chrome profile has the Claude extension.</td></tr>`;
   const unnamed = d && d.profiles.some(p => !p.name);
   document.getElementById("browsers-help").innerHTML = !d ? "" : [
     d.without_extension ? `${plural(d.without_extension, "other Chrome profile")} without the extension.` : "",

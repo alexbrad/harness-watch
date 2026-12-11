@@ -40,33 +40,43 @@ def chrome_dir(tmp_path):
     base = tmp_path / "Chrome"
     base.mkdir()
     make_profile(base, "Default", "Personal", "me@example.com", {"disable_reasons": [1]},
-                 {"bridgeDeviceId": "dev-personal"})
-    make_profile(base, "Profile 1", "Work", "me@work.example", {}, {"bridgeDeviceId": "dev-work", "bridgeDisplayName": "Work laptop"})
-    make_profile(base, "Profile 2", "Side", None, {"disable_reasons": []}, {"bridgeDeviceId": "dev-side"})
+                 {"bridgeDeviceId": "dev-personal", "accountUuid": "uuid-me"})
+    make_profile(base, "Profile 1", "Work", "me@work.example", {},
+                 {"bridgeDeviceId": "dev-work", "bridgeDisplayName": "Work laptop", "accountUuid": "UUID-WORK"})
+    make_profile(base, "Profile 2", "Side", None, {"disable_reasons": []}, {"bridgeDeviceId": "dev-side", "accountUuid": "uuid-me"})
     make_profile(base, "Profile 3", "No Claude")
     make_profile(base, "Profile 4", "Old", None, {"disable_reasons": 8192 | 2})  # an older Chrome's bitmask
+    make_profile(base, "Profile 5", "Friend", None, {}, {"bridgeDeviceId": "dev-friend", "accountUuid": "uuid-friend"})
+    make_profile(base, "Profile 6", "Signed out", None, {}, {"bridgeDeviceId": "dev-out"})
     return base
 
 
-def read(base, open_dirs=(), paired=None):
+ACCOUNTS = [{"account": "claude", "uuid": "uuid-me", "email": "me@example.com", "paired": "dev-side"},
+            {"account": "claude-work", "uuid": "uuid-work", "email": "me@work.example", "paired": "dev-work"}]
+
+
+def read(base, open_dirs=(), accounts=ACCOUNTS):
     return chrome.profiles(base, pid_fn=lambda: 42 if open_dirs else None, open_fn=lambda b, pid: set(open_dirs),
-                           paired_fn=lambda: paired or {})
+                           accounts_fn=lambda: accounts)
 
 
 def test_lists_profiles_with_the_extension_and_their_state(chrome_dir):
-    r = read(chrome_dir, open_dirs={"Profile 1", "Default"}, paired={"dev-work": ["claude-work"]})
+    r = read(chrome_dir, open_dirs={"Profile 1", "Default", "Profile 5", "Profile 6"})
 
-    got = {p["dir"]: (p["status"], p["profile"], p["name"], p["device_id"], p["paired_by"], p["disabled_because"])
-           for p in r["profiles"]}
+    got = {p["dir"]: (p["status"], p["profile"], p["name"], p["device_id"], p["paired_by"], p["disabled_because"],
+                      p["signed_in"]) for p in r["profiles"]}
+    me, work = {"account": "claude", "email": "me@example.com"}, {"account": "claude-work", "email": "me@work.example"}
     assert got == {
-        "Profile 1": ("connected", "Work", "Work laptop", "dev-work", ["claude-work"], []),
-        "Profile 2": ("disconnected", "Side", None, "dev-side", [], []),
-        "Default": ("disabled", "Personal", None, "dev-personal", [], ["turned off"]),
-        "Profile 4": ("disabled", "Old", None, None, [], ["needs new permissions", "waiting for you to allow it"]),
+        "Profile 1": ("connected", "Work", "Work laptop", "dev-work", ["claude-work"], [], work),  # ids match in any case
+        "Profile 5": ("connected", "Friend", None, "dev-friend", [], [], {"account": None, "email": None}),  # another account
+        "Profile 6": ("signed out", "Signed out", None, "dev-out", [], [], None),  # open and on, but no account
+        "Profile 2": ("disconnected", "Side", None, "dev-side", ["claude"], [], me),
+        "Default": ("disabled", "Personal", None, "dev-personal", [], ["turned off"], me),
+        "Profile 4": ("disabled", "Old", None, None, [], ["needs new permissions", "waiting for you to allow it"], None),
     }
-    assert [p["dir"] for p in r["profiles"]] == ["Profile 1", "Profile 2", "Profile 4", "Default"]  # connected first
+    assert [p["dir"] for p in r["profiles"]] == ["Profile 5", "Profile 1", "Profile 6", "Profile 2", "Profile 4", "Default"]
     assert r["without_extension"] == 1 and r["chrome_running"] is True
-    assert "secret" not in json.dumps(r)
+    assert "secret" not in json.dumps(r) and "uuid" not in json.dumps(r).lower()  # no token, no account id
 
 
 def test_nothing_is_connected_while_chrome_is_closed(chrome_dir):
@@ -91,16 +101,20 @@ def test_open_profiles_are_the_dirs_chrome_holds_files_in(chrome_dir):
     assert chrome.open_profiles(chrome_dir, None) == set()
 
 
-def test_each_account_is_paired_with_its_browser(tmp_path, monkeypatch):
+def test_each_accounts_login_and_browser(tmp_path, monkeypatch):
     """The default account, ~/.claude-* accounts, and a symlinked dir counted once."""
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
-    (tmp_path / ".claude.json").write_text(json.dumps({"chromeExtension": {"pairedDeviceId": "dev-a"}}))
+    (tmp_path / ".claude.json").write_text(json.dumps({
+        "oauthAccount": {"accountUuid": "u-a", "emailAddress": "a@example.com"}, "chromeExtension": {"pairedDeviceId": "dev-a"}}))
     (tmp_path / ".claude-work").mkdir()
     (tmp_path / ".claude-work" / ".claude.json").write_text(json.dumps({"chromeExtension": {"pairedDeviceId": "dev-b"}}))
     (tmp_path / ".claude-alias").symlink_to(tmp_path / ".claude-work")
-    (tmp_path / ".claude-new").mkdir()  # never paired
+    (tmp_path / ".claude-new").mkdir()  # never logged in
 
-    assert chrome.paired_devices(tmp_path) == {"dev-a": ["claude"], "dev-b": ["claude-alias"]}
+    accounts = chrome.claude_accounts(tmp_path)
+    assert accounts == [{"account": "claude", "uuid": "u-a", "email": "a@example.com", "paired": "dev-a"},
+                        {"account": "claude-alias", "uuid": None, "email": None, "paired": "dev-b"}]
+    assert chrome.paired_devices(accounts) == {"dev-a": ["claude"], "dev-b": ["claude-alias"]}
 
 
 @pytest.mark.parametrize("running, expected", [
@@ -129,11 +143,14 @@ def test_launch_refuses_anything_but_a_profile_dir():
 
 
 def chrome_app(base, launched, sessions_fn=lambda: [], paired=None, settings_ok=True, running=False):
+    accounts = [{"account": a, "uuid": None, "email": None, "paired": d} for d, accs in (paired or {}).items() for a in accs]
+
+    def browsers(sessions):
+        return chrome.profiles(base, pid_fn=lambda: 1 if running else None, open_fn=lambda b, pid: set(),
+                               accounts_fn=lambda: accounts, sessions=sessions)
+
     return server.create_app(
-        port=PORT, sessions_fn=sessions_fn,
-        browsers_fn=lambda sessions: chrome.profiles(base, pid_fn=lambda: 1 if running else None,
-                                                     open_fn=lambda b, pid: set(), paired_fn=lambda: paired or {},
-                                                     sessions=sessions),
+        port=PORT, sessions_fn=sessions_fn, browsers_fn=browsers,
         launch_fn=lambda d, url: launched.append(("launch", d, url)) or True,
         settings_fn=lambda d: launched.append(("settings", d)) or settings_ok)
 

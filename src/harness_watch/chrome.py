@@ -4,14 +4,16 @@ Read from Chrome's own files, never through Chrome or the network:
 - `Local State`: the profiles and their names and Google accounts.
 - `<profile>/Secure Preferences`: whether the extension is installed, its version, and why it is
   off (Chrome's disable reasons).
-- `<profile>/Local Extension Settings/<id>/`: the extension's storage (LevelDB). Only its device id
-  and the name you gave it are read; its sign-in is never read.
+- `<profile>/Local Extension Settings/<id>/`: the extension's storage (LevelDB). Only its device id,
+  the name you gave it and the id of the Claude account it is signed into are read; its tokens never.
 - `lsof` on Chrome's main process: which profiles are open now.
-- Each Claude Code account's `.claude.json`: the browser it is paired with (`chromeExtension`).
+- Each Claude Code account's `.claude.json`: its account id and email (`oauthAccount`), and the
+  browser it is paired with (`chromeExtension`).
 
-Connected is inferred: the extension is on and its profile is open, so its service worker runs and
-holds its link to your Claude account. The link itself lives in Chrome's network process, which no
-file shows; an extension that is signed out also counts as connected.
+Connected is inferred: the extension is on, signed in, and its profile is open, so its service
+worker runs and holds its link to the Claude account it is signed into; only sessions of that
+account can use it. The link itself lives in Chrome's network process, which no file shows. Signed
+out: no account id, which the extension removes along with its tokens when you sign out.
 
 Working: a live Claude Code session (or one of its sub-agents) has a Claude in Chrome tool call
 running, or made one in the last WORKING_S seconds, while busy. Its browser is the one the session
@@ -35,7 +37,7 @@ from .statusline import account_name
 EXTENSION_ID = "fcoeoabgfenejglbffodgkkbkcdhcgfn"  # Claude, on the Chrome Web Store
 STORE_URL = f"https://chromewebstore.google.com/detail/{EXTENSION_ID}"  # shows "Enable this item" when off
 APP = "Google Chrome"
-BRIDGE_KEYS = (b"bridgeDeviceId", b"bridgeDisplayName")
+BRIDGE_KEYS = (b"bridgeDeviceId", b"bridgeDisplayName", b"accountUuid")
 PROFILE_DIR = re.compile(r"Default|Profile \d+")  # never an option or a path to Chrome
 SETTINGS_URL = f"chrome://extensions/?id={EXTENSION_ID}"  # the extension's details page, with its switch
 WORKING_S = 30.0
@@ -103,10 +105,10 @@ def extension_state(profile: Path) -> dict | None:
 
 
 def bridge(profile: Path) -> dict:
-    """The extension's device id and the name you gave it (stored as JSON strings)."""
+    """The extension's device id, the name you gave it and its Claude account id (JSON strings)."""
     raw = leveldb.read(profile / "Local Extension Settings" / EXTENSION_ID, BRIDGE_KEYS)
     out = {}
-    for key, field in zip(BRIDGE_KEYS, ("device_id", "name")):
+    for key, field in zip(BRIDGE_KEYS, ("device_id", "name", "account_uuid")):
         try:
             value = json.loads(raw[key]) if key in raw else None
         except ValueError:
@@ -169,25 +171,38 @@ def config_dirs(home: Path | None = None) -> list[tuple[str, Path]]:
     return out
 
 
-_paired: dict[Path, tuple[tuple[int, int], str | None]] = {}
+_accounts: dict[Path, tuple[tuple[int, int], dict]] = {}
 
 
-def paired_devices(home: Path | None = None) -> dict[str, list[str]]:
-    """{device id: [accounts]}: the browser each Claude Code account sends its browser actions to.
-    A config file is parsed again only when it changes (it can be large)."""
-    out: dict[str, list[str]] = {}
+def claude_accounts(home: Path | None = None) -> list[dict]:
+    """[{account, uuid, email, paired}] per Claude Code account: its login's account id and email,
+    and the browser it sends browser actions to. A config file is parsed again only when it
+    changes (it can be large)."""
+    out = []
     for account, path in config_dirs(home):
         try:
             st = path.stat()
         except OSError:
             continue
         stamp = (st.st_size, st.st_mtime_ns)
-        cached = _paired.get(path)
+        cached = _accounts.get(path)
         if not cached or cached[0] != stamp:
-            device = (_json(path).get("chromeExtension") or {}).get("pairedDeviceId")
-            cached = _paired[path] = (stamp, device if isinstance(device, str) else None)
-        if cached[1]:
-            out.setdefault(cached[1], []).append(account)
+            data = _json(path)
+            login = data.get("oauthAccount") if isinstance(data.get("oauthAccount"), dict) else {}
+            device = (data.get("chromeExtension") or {}).get("pairedDeviceId")
+            info = {"uuid": login.get("accountUuid"), "email": login.get("emailAddress"),
+                    "paired": device if isinstance(device, str) else None}
+            cached = _accounts[path] = (stamp, {k: v if isinstance(v, str) and v else None for k, v in info.items()})
+        out.append({"account": account, **cached[1]})
+    return out
+
+
+def paired_devices(accounts: list[dict]) -> dict[str, list[str]]:
+    """{device id: [accounts paired with it]}."""
+    out: dict[str, list[str]] = {}
+    for a in accounts:
+        if a["paired"]:
+            out.setdefault(a["paired"], []).append(a["account"])
     return out
 
 
@@ -216,10 +231,19 @@ def working(sessions, paired: dict[str, list[str]], now: float | None = None) ->
     return out
 
 
-STATUS_ORDER = {"working": 0, "connected": 1, "disconnected": 2, "disabled": 3}
+STATUS_ORDER = {"working": 0, "connected": 1, "signed out": 2, "disconnected": 3, "disabled": 4}
 
 
-def profiles(base: Path | None = None, pid_fn=chrome_pid, open_fn=open_profiles, paired_fn=paired_devices,
+def signed_in(account_uuid: str | None, accounts: list[dict]) -> dict | None:
+    """The Claude account the extension is signed into: {account, email}, `account` None when no
+    Claude Code config on this Mac uses it; None when signed out."""
+    if not account_uuid:
+        return None
+    mine = next((a for a in accounts if a["uuid"] and a["uuid"].lower() == account_uuid.lower()), None)
+    return {"account": mine["account"], "email": mine["email"]} if mine else {"account": None, "email": None}
+
+
+def profiles(base: Path | None = None, pid_fn=chrome_pid, open_fn=open_profiles, accounts_fn=claude_accounts,
              sessions=()) -> dict:
     """Every Chrome profile with the extension installed, working and connected ones first, plus
     how many profiles don't have it. `sessions`: the live Claude Code sessions."""
@@ -227,7 +251,8 @@ def profiles(base: Path | None = None, pid_fn=chrome_pid, open_fn=open_profiles,
     names = profile_names(base)
     pid = pid_fn()
     running = open_fn(base, pid)
-    paired = paired_fn()
+    accounts = accounts_fn()
+    paired = paired_devices(accounts)
     busy = working(sessions, paired)
     items, without = [], 0
     for d, info in names.items():
@@ -236,11 +261,12 @@ def profiles(base: Path | None = None, pid_fn=chrome_pid, open_fn=open_profiles,
             without += 1
             continue
         b = bridge(base / d)
+        login = signed_in(b.pop("account_uuid"), accounts)  # the id itself stays here
         users = busy.get(b["device_id"] or "", [])
         status = ("working" if users else "disabled" if not state["enabled"]
-                  else "connected" if d in running else "disconnected")
+                  else "disconnected" if d not in running else "connected" if login else "signed out")
         items.append({"dir": d, "profile": info["name"], "email": info["email"], **state, **b,
-                      "open": d in running, "status": status, "working_for": users,
+                      "open": d in running, "status": status, "working_for": users, "signed_in": login,
                       "paired_by": paired.get(b["device_id"] or "", [])})
     items.sort(key=lambda p: (STATUS_ORDER[p["status"]], p["profile"].lower()))
     return {"chrome_running": pid is not None, "profiles": items, "without_extension": without,
