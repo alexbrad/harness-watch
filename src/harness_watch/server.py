@@ -130,8 +130,9 @@ def create_app(
     usage_fn=lambda: [],
     hostname: str | None = None,
     page_key: str | None = None,
-    browsers_fn=chrome.profiles,
+    browsers_fn=lambda sessions: chrome.profiles(sessions=sessions),
     launch_fn=chrome.launch,
+    settings_fn=chrome.open_settings,
 ) -> FastAPI:
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -339,22 +340,29 @@ def create_app(
 
     @app.get("/api/browsers")
     async def browsers():
-        """Chrome profiles with the Claude extension: on, off, open, paired (chrome.py)."""
-        return await asyncio.to_thread(browsers_fn)
+        """Chrome profiles with the Claude extension: on, off, open, paired, working (chrome.py)."""
+        live = await asyncio.to_thread(current_sessions)
+        return await asyncio.to_thread(browsers_fn, live)
 
     @app.post("/api/browsers/{profile_dir}/{action}")
     async def browser_action(profile_dir: str, action: str):
-        """open: a window of the profile, which starts the extension. enable: the extension's Web
-        Store page in that profile, whose "Enable this item" turns it on (Chrome lets nothing
-        outside it flip the switch, and won't open chrome://extensions from a command line)."""
-        if action not in ("open", "enable"):
+        """enable: the extension's Web Store page in that profile, whose "Enable this item" turns it
+        on. disable: the extension's details page there, with its switch (through AppleScript:
+        Chrome opens no chrome:// page from a command line). Chrome lets nothing outside it flip
+        the switch itself."""
+        if action not in ("enable", "disable"):
             raise HTTPException(404, "no such action")
-        known = {p["dir"]: p for p in (await asyncio.to_thread(browsers_fn))["profiles"]}
-        if profile_dir not in known:
+        data = await asyncio.to_thread(browsers_fn, [])
+        if profile_dir not in {p["dir"] for p in data["profiles"]}:
             raise HTTPException(404, "no Chrome profile with the Claude extension by that name")
-        url = chrome.STORE_URL if action == "enable" else None
-        if not await asyncio.to_thread(launch_fn, profile_dir, url):
-            raise HTTPException(502, "Chrome could not open the profile")
+        if action == "enable":
+            ok = await asyncio.to_thread(launch_fn, profile_dir, chrome.STORE_URL)
+        elif not data["chrome_running"]:
+            raise HTTPException(409, "Chrome isn't running: start it first")
+        else:
+            ok = await asyncio.to_thread(settings_fn, profile_dir)
+        if not ok:
+            raise HTTPException(502, "Chrome could not open the page (did macOS ask whether harness-watch may control Chrome?)")
         return {"ok": True}
 
     app.mount("/", Static(directory=STATIC, html=True), name="static")

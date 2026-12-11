@@ -1138,7 +1138,7 @@ function render() {
 // --- Browsers: Claude in Chrome per Chrome profile ---
 
 function connectedCount() {
-  return browsers.data ? browsers.data.profiles.filter(p => p.status === "connected").length : null;
+  return browsers.data ? browsers.data.profiles.filter(p => p.status === "connected" || p.status === "working").length : null;
 }
 
 async function loadBrowsers() {
@@ -1151,25 +1151,27 @@ async function loadBrowsers() {
 }
 
 const BROWSER_STATUS = {
-  connected: ["live", "connected", "On, and its profile is open: Claude Code can use it"],
+  working: ["busy-now", "working", "A Claude Code session is using it right now"],
+  connected: ["busy", "connected", "On, and its profile is open: Claude Code can use it"],
   disconnected: ["closed", "disconnected", "On, but no window of this profile is open"],
   disabled: ["off", "disabled", "Turned off in this profile"],
 };
 
 function browserRow(p) {
   const [cls, label, tip] = BROWSER_STATUS[p.status];
-  const why = p.status === "disabled" && p.disabled_because.length ? `<span class="since">${esc(p.disabled_because.join(", "))}</span>` : "";
+  const why = p.status === "disabled" && p.disabled_because.length ? `<span class="since">${esc(p.disabled_because.join(", "))}</span>`
+    : p.status === "working" ? `<span class="since" title="${esc(p.working_for.join(", "))}">for ${esc(p.working_for.join(", "))}</span>` : "";
   const name = p.name
     ? `<span class="name">${esc(p.name)}</span>`
     : `<span class="muted" title="Claude Code lists it as “Browser 1”, “Browser 2”…">no name</span>
        <span class="since">suggested: ${esc(p.profile)}</span>`;
   const users = p.paired_by.map(a => {
-    const warn = p.status !== "connected" ? ` <span class="warn-icon" title="${esc(`${a} sends its browser actions here, but this extension is ${label}`)}">⚠</span>` : "";
+    const warn = p.status !== "connected" && p.status !== "working" ? ` <span class="warn-icon" title="${esc(`${a} sends its browser actions here, but this extension is ${label}`)}">⚠</span>` : "";
     return `<span class="account ${a === "claude" ? "" : "work"}" title="Claude Code (${esc(a)}) sends its browser actions here">${esc(a)}</span>${warn}`;
   }).join("<br>");
-  const action = p.status === "disabled"
+  const action = !p.enabled
     ? `<button data-browser="enable" data-dir="${esc(p.dir)}" title="Opens the extension's Chrome Web Store page in this profile: click “Enable this item” there">Enable…</button>`
-    : `<button data-browser="open" data-dir="${esc(p.dir)}" title="Opens a new window of this profile${p.status === "connected" ? "" : ": the extension starts and connects"}">${p.status === "connected" ? "Open window" : "Connect"}</button>`;
+    : `<button data-browser="disable" data-dir="${esc(p.dir)}" title="Opens the extension's settings in a new window of this profile: turn it off with its switch">Disable…</button>`;
   return `
     <tr class="browser ${p.status}">
       <td><span class="pill ${cls}" title="${esc(tip)}">${label}</span>${why}</td>
@@ -1191,8 +1193,8 @@ function renderBrowsers() {
   const unnamed = d && d.profiles.some(p => !p.name);
   document.getElementById("browsers-help").innerHTML = !d ? "" : [
     d.without_extension ? `${plural(d.without_extension, "other Chrome profile")} without the extension.` : "",
-    unnamed ? "To name one: connect it, then in Claude Code ask Claude to switch browser. Each connected extension " +
-      "shows a confirmation screen with a name field; type the name there." : "",
+    unnamed ? "To name one: open a window of its profile so it connects, then in Claude Code ask Claude to switch " +
+      "browser. Each connected extension shows a confirmation screen with a name field; type the name there." : "",
   ].filter(Boolean).join(" ");
 }
 
@@ -1205,7 +1207,7 @@ async function browserAction(btn) {
     const body = await resp.json().catch(() => ({}));
     if (!resp.ok) return toast(body.detail || body.error || `Failed (${resp.status})`, true);
     toast(action === "enable" ? `Opened the Web Store in ${p?.profile || dir}: click “Enable this item”`
-      : `Opened a window of ${p?.profile || dir}`);
+      : `Opened the extension's settings in ${p?.profile || dir}: turn it off with its switch`);
     for (const ms of [3000, 12000]) setTimeout(loadBrowsers, ms);  // Chrome writes its settings a few seconds later
   } catch (err) {
     toast(`Failed: ${err}`, true);
@@ -1537,6 +1539,6 @@ setInterval(() => {
   renderDetail();  // and running times; refreshes open shell outputs
   // The all-sessions list: every second while indexing, else every 10 s.
   if (view === "all" && (history_.indexing?.running || Date.now() - history_.loadedAt > 10_000)) loadHistory();
-  // Browsers: every 5 s while shown, else every minute for the tab's count.
-  if (Date.now() - browsers.loadedAt > (view === "browsers" ? 5_000 : 60_000)) loadBrowsers();
+  // Browsers: every 3 s while shown (working comes and goes), else every minute for the tab's count.
+  if (Date.now() - browsers.loadedAt > (view === "browsers" ? 3_000 : 60_000)) loadBrowsers();
 }, 1000);

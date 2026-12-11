@@ -1,13 +1,15 @@
 """Claude in Chrome per profile: from a Chrome data dir laid out as Chrome writes it, through the API."""
 
 import json
+import os
 import subprocess
+import time
 
 import plyvel
 import pytest
 from fastapi.testclient import TestClient
 
-from harness_watch import chrome, server
+from harness_watch import chrome, registry, server
 
 ID = chrome.EXTENSION_ID
 PORT = 8787
@@ -126,32 +128,136 @@ def test_launch_refuses_anything_but_a_profile_dir():
             chrome.launch(bad, pid_fn=lambda: None, popen=None)
 
 
-def test_api_lists_browsers_and_opens_or_enables_a_profile(chrome_dir, monkeypatch):
-    """End to end: the page's requests, the real reader on a Chrome dir, the launch at the boundary."""
-    monkeypatch.setenv("HARNESS_WATCH_CHROME_DIR", str(chrome_dir))
-    launched = []
-    app = server.create_app(port=PORT, browsers_fn=lambda: chrome.profiles(
-        pid_fn=lambda: None, paired_fn=lambda: {"dev-side": ["claude"]}),
-        launch_fn=lambda d, url: launched.append((d, url)) or True)
-    c = TestClient(app, base_url=f"http://127.0.0.1:{PORT}")
+def chrome_app(base, launched, sessions_fn=lambda: [], paired=None, settings_ok=True, running=False):
+    return server.create_app(
+        port=PORT, sessions_fn=sessions_fn,
+        browsers_fn=lambda sessions: chrome.profiles(base, pid_fn=lambda: 1 if running else None,
+                                                     open_fn=lambda b, pid: set(), paired_fn=lambda: paired or {},
+                                                     sessions=sessions),
+        launch_fn=lambda d, url: launched.append(("launch", d, url)) or True,
+        settings_fn=lambda d: launched.append(("settings", d)) or settings_ok)
 
-    r = c.get("/api/browsers").json()
-    side = next(p for p in r["profiles"] if p["dir"] == "Profile 2")
+
+def test_api_enables_and_disables_through_chromes_own_pages(chrome_dir):
+    launched = []
+    c = TestClient(chrome_app(chrome_dir, launched, paired={"dev-side": ["claude"]}, running=True),
+                   base_url=f"http://127.0.0.1:{PORT}")
+
+    side = next(p for p in c.get("/api/browsers").json()["profiles"] if p["dir"] == "Profile 2")
     assert (side["status"], side["paired_by"]) == ("disconnected", ["claude"])
 
-    assert c.post("/api/browsers/Profile 2/open", headers=ORIGIN).json() == {"ok": True}
     assert c.post("/api/browsers/Default/enable", headers=ORIGIN).json() == {"ok": True}
-    assert launched == [("Profile 2", None), ("Default", chrome.STORE_URL)]
+    assert c.post("/api/browsers/Profile 2/disable", headers=ORIGIN).json() == {"ok": True}
+    assert launched == [("launch", "Default", chrome.STORE_URL), ("settings", "Profile 2")]
 
-    assert c.post("/api/browsers/Profile 3/open", headers=ORIGIN).status_code == 404  # no extension there
-    assert c.post("/api/browsers/Profile 2/delete", headers=ORIGIN).status_code == 404
-    assert c.post("/api/browsers/Profile 2/open", headers={"origin": "https://evil.example"}).status_code == 403
+    assert c.post("/api/browsers/Profile 3/enable", headers=ORIGIN).status_code == 404  # no extension there
+    assert c.post("/api/browsers/Profile 2/open", headers=ORIGIN).status_code == 404  # no such action any more
+    assert c.post("/api/browsers/Profile 2/disable", headers={"origin": "https://evil.example"}).status_code == 403
     assert len(launched) == 2
 
 
-def test_api_reports_when_chrome_cannot_open(chrome_dir, monkeypatch):
-    monkeypatch.setenv("HARNESS_WATCH_CHROME_DIR", str(chrome_dir))
-    app = server.create_app(port=PORT, browsers_fn=lambda: chrome.profiles(pid_fn=lambda: None, paired_fn=dict),
-                            launch_fn=lambda d, url: False)
-    c = TestClient(app, base_url=f"http://127.0.0.1:{PORT}")
-    assert c.post("/api/browsers/Profile 1/open", headers=ORIGIN).status_code == 502
+def test_api_reports_failures(chrome_dir):
+    launched = []
+    c = TestClient(chrome_app(chrome_dir, launched, settings_ok=False, running=True), base_url=f"http://127.0.0.1:{PORT}")
+    assert c.post("/api/browsers/Profile 1/disable", headers=ORIGIN).status_code == 502
+    c = TestClient(chrome_app(chrome_dir, launched), base_url=f"http://127.0.0.1:{PORT}")
+    assert c.post("/api/browsers/Profile 1/disable", headers=ORIGIN).status_code == 409  # Chrome not running
+
+
+def test_open_settings_points_the_profiles_new_window_at_the_extension(monkeypatch):
+    calls = []
+
+    def script(text, *args):
+        calls.append(args)
+        return "11, 12" if not args else "ok"
+
+    assert chrome.open_settings("Profile 2", pid_fn=lambda: 1, script=script,
+                                launch_fn=lambda d, url, pid_fn: calls.append(("launch", d, url)) or True)
+    assert calls == [(), ("launch", "Profile 2", None), (",11,12,", chrome.SETTINGS_URL)]
+    assert not chrome.open_settings("Profile 2", pid_fn=lambda: None, script=script)  # Chrome closed
+    with pytest.raises(ValueError):
+        chrome.open_settings("--x", pid_fn=lambda: 1, script=script)
+
+
+class S:  # a live session, as the registry gives it
+    def __init__(self, name, status="busy", account="claude", browser=None):
+        self.name, self.status, self.account = name, status, account
+        self.stats = {"browser": browser} if browser else {}
+
+
+def test_working_follows_busy_sessions_using_the_browser():
+    now = 1_800_000_000.0
+    recent, old = "2027-01-15T08:00:00+00:00", "2027-01-15T07:00:00+00:00"
+    assert chrome._epoch(recent) == now
+    paired = {"dev-a": ["claude"], "dev-b": ["claude-work"]}
+    sessions = [
+        S("calls now", browser={"at": old, "running": True, "device": None}),  # unanswered call: dev-a
+        S("just did", account="claude-work", browser={"at": recent, "running": False, "device": None}),
+        S("picked one", browser={"at": recent, "running": False, "device": "dev-c"}),  # select_browser
+        S("long ago", browser={"at": old, "running": False, "device": None}),
+        S("waiting on you", status="waiting", browser={"at": recent, "running": True, "device": None}),
+        S("no browser"),
+    ]
+    assert chrome.working(sessions, paired, now=now) == {"dev-a": ["calls now"], "dev-b": ["just did"],
+                                                         "dev-c": ["picked one"]}
+
+
+def test_a_session_calling_claude_in_chrome_shows_its_browser_working(chrome_dir, tmp_path, monkeypatch):
+    """End to end: a live Claude Code process whose transcript has a Claude in Chrome call still
+    running, read by the real registry and transcript reader, shows on the browser it is paired with."""
+    home = tmp_path / "claude"
+    (home / "sessions").mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home))
+    proc = subprocess.Popen(["sleep", "60"])
+    try:
+        sid = f"sess-{proc.pid}"
+        (home / "sessions" / f"{proc.pid}.json").write_text(json.dumps({
+            "pid": proc.pid, "sessionId": sid, "cwd": "/Users/me/demo", "name": "researcher", "status": "busy",
+            "statusUpdatedAt": int(time.time() * 1000), "startedAt": int(time.time() * 1000)}))
+        proj = home / "projects" / "-Users-me-demo"
+        proj.mkdir(parents=True)
+        transcript = proj / f"{sid}.jsonl"
+        call = {"type": "assistant", "cwd": "/Users/me/demo", "timestamp": "2026-01-01T00:00:00Z",
+                "message": {"id": "m1", "model": "claude-opus-5-5", "content": [
+                    {"type": "tool_use", "id": "u1", "name": "mcp__claude-in-chrome__navigate", "input": {"url": "x"}}]}}
+        transcript.write_text(json.dumps(call) + "\n")
+
+        account = registry_account()
+        c = TestClient(chrome_app(chrome_dir, [], sessions_fn=registry.live_sessions, paired={"dev-work": [account]}),
+                       base_url=f"http://127.0.0.1:{PORT}")
+        work = next(p for p in c.get("/api/browsers").json()["profiles"] if p["dir"] == "Profile 1")
+        assert (work["status"], work["working_for"]) == ("working", ["researcher"])
+
+        # The call returns, long ago: no longer working.
+        with transcript.open("a") as f:
+            f.write(json.dumps({"type": "user", "timestamp": "2026-01-01T00:00:05Z", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "u1", "content": "done"}]}}) + "\n")
+        work = next(p for p in c.get("/api/browsers").json()["profiles"] if p["dir"] == "Profile 1")
+        assert work["status"] == "disconnected"
+    finally:
+        proc.kill()
+        proc.wait()
+
+
+def registry_account():
+    """The account the registry gives a process: this test's processes inherit our environment."""
+    from harness_watch.statusline import account_name
+    return account_name(os.environ.get("CLAUDE_CONFIG_DIR"))
+
+
+
+def test_the_transcript_remembers_the_browser_the_session_picked(tmp_path):
+    from harness_watch import transcript
+    path = tmp_path / "s.jsonl"
+    entries = [
+        {"type": "assistant", "timestamp": "t1", "message": {"id": "m1", "content": [
+            {"type": "tool_use", "id": "u1", "name": "mcp__claude-in-chrome__select_browser", "input": {"deviceId": "dev-x"}}]}},
+        {"type": "user", "timestamp": "t2", "message": {"content": [{"type": "tool_result", "tool_use_id": "u1", "content": "ok"}]}},
+        {"type": "assistant", "timestamp": "t3", "message": {"id": "m2", "content": [
+            {"type": "tool_use", "id": "u2", "name": "Bash", "input": {"command": "ls"}}]}},
+    ]
+    path.write_text("".join(json.dumps(e) + "\n" for e in entries))
+    st = transcript.TranscriptStats(path)
+    st.refresh()
+    assert st.to_json()["browser"] == {"at": "t2", "running": False, "device": "dev-x"}
+    assert transcript.TranscriptStats(tmp_path / "none.jsonl").browser_json() is None

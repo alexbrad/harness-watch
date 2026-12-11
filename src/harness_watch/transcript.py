@@ -21,6 +21,7 @@ ACTIVITY_KEYS = ("files_edited", "files_read", "dirs_listed")
 ACTIVITY_FIELDS = (*ACTIVITY_KEYS, "repos")  # the per-file detail, kept out of the per-second push
 BACKGROUND_TOOLS = {"Bash": "shell", "Monitor": "monitor"}  # tools whose commands can outlive the call
 HANDBACK = "SubagentHandback"  # a sub-agent's last tool call: hands its report to the parent
+CHROME_TOOL = re.compile(r"mcp__claude[-_]in[-_]chrome__", re.IGNORECASE)  # Claude in Chrome's tools
 TOKEN_KEYS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
 CHUNK = 8 << 20  # read big transcripts in 8 MB pieces
 
@@ -64,6 +65,11 @@ class TranscriptStats:
     # for the index; None: not collected.
     events: list[tuple[str, dict]] | None = field(default=None, repr=False, compare=False)
     _handback: str | None = None  # id of the SubagentHandback call, whose result ends a sub-agent's turn
+    # Claude in Chrome: when a call or its result was last seen, calls still unanswered, and the
+    # browser picked with select_browser (its deviceId).
+    browser_at: str | None = None
+    _browser_open: list[str] = field(default_factory=list)
+    browser_device: str | None = None
 
     def to_state(self) -> dict:
         """Everything needed to resume reading later, as JSON-able data (path excluded)."""
@@ -186,6 +192,12 @@ class TranscriptStats:
                     del self._uses[next(iter(self._uses))]
             if name == HANDBACK:
                 self._handback = block.get("id")
+            if isinstance(name, str) and CHROME_TOOL.match(name):
+                self.browser_at = self._ts
+                if block.get("id"):
+                    self._browser_open = [*self._browser_open[-15:], block["id"]]
+                if name.endswith("__select_browser") and isinstance(args, dict) and isinstance(args.get("deviceId"), str):
+                    self.browser_device = args["deviceId"]
         # Split entries of one response arrive text first, tool calls after: only a call reopens the turn.
         if uses:
             self.working = any(b.get("name") != HANDBACK for b in uses)
@@ -215,6 +227,9 @@ class TranscriptStats:
                 if answer:
                     self.events.append(("msg", {**answer, "ts": ts}))
             self.working = use_id != self._handback
+            if use_id in self._browser_open:
+                self._browser_open.remove(use_id)
+                self.browser_at = ts
             use = self._uses.pop(use_id, None)
             if not isinstance(result, dict):
                 continue
@@ -306,6 +321,12 @@ class TranscriptStats:
                 entry["branches"].append(branch_then)
         return out
 
+    def browser_json(self) -> dict | None:
+        """Claude in Chrome use: {"at", "running", "device"}; None if the transcript never used it."""
+        if not self.browser_at:
+            return None
+        return {"at": self.browser_at, "running": bool(self._browser_open), "device": self.browser_device}
+
     @property
     def context_tokens(self) -> int | None:
         """Tokens the next request starts from: the last request's prompt plus its output."""
@@ -343,6 +364,7 @@ class TranscriptStats:
             "dirs_listed": self.dirs_listed,
             "repos": self.repos_json(),
             "limit": self.limit,
+            "browser": self.browser_json(),
             "last_response_at": self.last_response_at,
             "first_activity": self.first_activity,
             "last_activity": self.last_activity,

@@ -113,6 +113,10 @@ def build(main: transcript.TranscriptStats, subs: list[tuple[transcript.Transcri
     hits = [r.limit for r in readers if r.limit and r.limit.get("at")]
     j["limit"] = max(hits, key=lambda h: h["at"]) if hits else None
     j["last_response_at"] = max((r.last_response_at for r in readers if r.last_response_at), default=None)
+    # Claude in Chrome: the newest use by any of them; the browser the main session picked wins.
+    uses = [b for r in readers if (b := r.browser_json())]
+    j["browser"] = {"at": max(b["at"] for b in uses), "running": any(b["running"] for b in uses),
+                    "device": next((b["device"] for b in uses if b["device"]), None)} if uses else None
     j["tokens_total"] = sum(j["tokens"].values())
     j["cost_usd"] = round(sum(j["cost_parts"].values()), 4)
     j["subagents"] = agents

@@ -394,6 +394,9 @@ svg.has-sel .fl-msg:not(.sel) { opacity: .2; }
 
 /* Browsers: Claude in Chrome per Chrome profile */
 .pill.off { color: var(--warn); border: 1px solid currentColor; }
+.pill.busy-now { background: var(--busy); color: var(--surface); animation: pulse 1.6s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity: .55; } }
+@media (prefers-reduced-motion: reduce) { .pill.busy-now { animation: none; } }
 tr.browser.disabled td { color: var(--muted); }
 tr.browser.disabled .name { font-weight: 500; }
 .col-browser-action { width: 120px; text-align: right; }

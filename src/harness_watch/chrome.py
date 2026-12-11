@@ -12,6 +12,11 @@ Read from Chrome's own files, never through Chrome or the network:
 Connected is inferred: the extension is on and its profile is open, so its service worker runs and
 holds its link to your Claude account. The link itself lives in Chrome's network process, which no
 file shows; an extension that is signed out also counts as connected.
+
+Working: a live Claude Code session (or one of its sub-agents) has a Claude in Chrome tool call
+running, or made one in the last WORKING_S seconds, while busy. Its browser is the one the session
+picked with select_browser, else its account's paired one. Use from the Claude app or claude.ai's
+side panel is not seen.
 """
 
 from __future__ import annotations
@@ -20,6 +25,8 @@ import json
 import os
 import re
 import subprocess
+import time
+from datetime import datetime
 from pathlib import Path
 
 from . import leveldb
@@ -30,6 +37,9 @@ STORE_URL = f"https://chromewebstore.google.com/detail/{EXTENSION_ID}"  # shows 
 APP = "Google Chrome"
 BRIDGE_KEYS = (b"bridgeDeviceId", b"bridgeDisplayName")
 PROFILE_DIR = re.compile(r"Default|Profile \d+")  # never an option or a path to Chrome
+SETTINGS_URL = f"chrome://extensions/?id={EXTENSION_ID}"  # the extension's details page, with its switch
+WORKING_S = 30.0
+OSASCRIPT_TIMEOUT_S = 60.0  # the first time, macOS asks whether harness-watch may control Chrome
 
 # Chromium's DisableReason bit flags (extensions/browser/disable_reason.h); others show their code.
 DISABLE_REASONS = {
@@ -181,27 +191,57 @@ def paired_devices(home: Path | None = None) -> dict[str, list[str]]:
     return out
 
 
-STATUS_ORDER = {"connected": 0, "disconnected": 1, "disabled": 2}
+def _epoch(iso) -> float | None:
+    try:
+        return datetime.fromisoformat(iso).timestamp() if isinstance(iso, str) else None
+    except ValueError:
+        return None
 
 
-def profiles(base: Path | None = None, pid_fn=chrome_pid, open_fn=open_profiles, paired_fn=paired_devices) -> dict:
-    """Every Chrome profile with the extension installed, connected ones first, plus how many
-    profiles don't have it."""
+def working(sessions, paired: dict[str, list[str]], now: float | None = None) -> dict[str, list[str]]:
+    """{device id: [names of the live sessions using that browser now]}."""
+    by_account = {a: device for device, accounts in paired.items() for a in accounts}
+    now = time.time() if now is None else now
+    out: dict[str, list[str]] = {}
+    for s in sessions:
+        b = (s.stats or {}).get("browser")
+        if not b or s.status != "busy":  # idle or waiting on you: not working, whatever is unanswered
+            continue
+        at = _epoch(b.get("at"))
+        if not (b.get("running") or (at is not None and now - at <= WORKING_S)):
+            continue
+        device = b.get("device") or by_account.get(s.account or "claude")
+        if device:
+            out.setdefault(device, []).append(s.name)
+    return out
+
+
+STATUS_ORDER = {"working": 0, "connected": 1, "disconnected": 2, "disabled": 3}
+
+
+def profiles(base: Path | None = None, pid_fn=chrome_pid, open_fn=open_profiles, paired_fn=paired_devices,
+             sessions=()) -> dict:
+    """Every Chrome profile with the extension installed, working and connected ones first, plus
+    how many profiles don't have it. `sessions`: the live Claude Code sessions."""
     base = base or chrome_dir()
     names = profile_names(base)
     pid = pid_fn()
     running = open_fn(base, pid)
     paired = paired_fn()
+    busy = working(sessions, paired)
     items, without = [], 0
     for d, info in names.items():
         state = extension_state(base / d)
         if state is None:
             without += 1
             continue
-        status = "disabled" if not state["enabled"] else "connected" if d in running else "disconnected"
         b = bridge(base / d)
+        users = busy.get(b["device_id"] or "", [])
+        status = ("working" if users else "disabled" if not state["enabled"]
+                  else "connected" if d in running else "disconnected")
         items.append({"dir": d, "profile": info["name"], "email": info["email"], **state, **b,
-                      "open": d in running, "status": status, "paired_by": paired.get(b["device_id"] or "", [])})
+                      "open": d in running, "status": status, "working_for": users,
+                      "paired_by": paired.get(b["device_id"] or "", [])})
     items.sort(key=lambda p: (STATUS_ORDER[p["status"]], p["profile"].lower()))
     return {"chrome_running": pid is not None, "profiles": items, "without_extension": without,
             "store_url": STORE_URL}
@@ -212,8 +252,8 @@ def launch(profile_dir: str, url: str | None = None, pid_fn=chrome_pid, popen=su
     """Open a window of this profile (and `url` in it). With Chrome running, its own binary hands
     the request to the running browser and exits; otherwise `open` starts Chrome through macOS.
     Started in a session of its own and never killed: should Chrome quit in between, the binary
-    becomes the browser itself and must outlive us. chrome:// pages can't be opened this way
-    (Chrome shows a blank page), hence the Web Store page to turn the extension on."""
+    becomes the browser itself and must outlive us. chrome://, about: and data: URLs are dropped
+    this way (a blank or new-tab page): see open_settings."""
     if not PROFILE_DIR.fullmatch(profile_dir):
         raise ValueError("not a Chrome profile dir")
     args = [f"--profile-directory={profile_dir}", "--new-window", *([url] if url else [])]
@@ -237,3 +277,51 @@ def _binary(pid: int) -> str | None:
         return None
     path = out.strip()
     return path if path.endswith(f"/{APP}.app/Contents/MacOS/{APP}") and os.path.isfile(path) else None
+
+
+# Points the window that wasn't there before at the page: Chrome's AppleScript may open chrome://
+# URLs, but can't pick a profile, so the profile's window is opened first by `launch`.
+_SETTINGS_SCRIPT = """
+on run argv
+  set beforeIds to item 1 of argv
+  set pageURL to item 2 of argv
+  tell application "Google Chrome"
+    repeat 40 times
+      repeat with w in windows
+        if beforeIds does not contain ("," & (id of w as text) & ",") then
+          set URL of active tab of w to pageURL
+          return "ok"
+        end if
+      end repeat
+      delay 0.25
+    end repeat
+  end tell
+  return "no new window"
+end run
+"""
+
+
+def _osascript(script: str, *args: str) -> str | None:
+    try:
+        r = subprocess.run(["osascript", "-e", script, *args], capture_output=True, text=True,
+                           timeout=OSASCRIPT_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def open_settings(profile_dir: str, pid_fn=chrome_pid, launch_fn=None, script=_osascript) -> bool:
+    """The extension's details page (its on/off switch) in a new window of this profile. Needs
+    Chrome running: AppleScript would start it with whatever profile it last used."""
+    if not PROFILE_DIR.fullmatch(profile_dir):
+        raise ValueError("not a Chrome profile dir")
+    if pid_fn() is None:
+        return False
+    before = script('tell application "Google Chrome" to get id of windows')
+    if before is None:
+        return False
+    if not (launch_fn or launch)(profile_dir, None, pid_fn=pid_fn):
+        return False
+    ids = "," + before.replace(" ", "") + ","
+    return script(_SETTINGS_SCRIPT, ids, SETTINGS_URL) == "ok"
+
